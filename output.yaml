@@ -1,5 +1,8 @@
 bottom:
 - !!python/tuple
+  - 721
+  - 355
+- !!python/tuple
   - 734
   - 802
 - !!python/tuple
@@ -38,6 +41,9 @@ bottom:
 - !!python/tuple
   - 127
   - 891
+- !!python/tuple
+  - 89
+  - 904
 corners:
 - !!python/tuple
   - 76
@@ -52,6 +58,9 @@ corners:
   - 746
   - 801
 left:
+- !!python/tuple
+  - 89
+  - 904
 - !!python/tuple
   - 88
   - 850
@@ -79,7 +88,13 @@ left:
 - !!python/tuple
   - 78
   - 73
+- !!python/tuple
+  - 746
+  - 801
 right:
+- !!python/tuple
+  - 721
+  - 355
 - !!python/tuple
   - 724
   - 376
@@ -113,7 +128,13 @@ right:
 - !!python/tuple
   - 745
   - 785
+- !!python/tuple
+  - 89
+  - 904
 top:
+- !!python/tuple
+  - 76
+  - 34
 - !!python/tuple
   - 150
   - 61
@@ -141,3 +162,6 @@ top:
 - !!python/tuple
   - 701
   - 339
+- !!python/tuple
+  - 721
+  - 355
