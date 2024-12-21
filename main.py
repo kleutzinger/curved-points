@@ -22,7 +22,7 @@ def interpolate_curve(points, num=100):
 
 
 def map_curved_to_rectangular(top_curve, right_curve, bottom_curve, left_curve, corners, output_width, output_height):
-    """Map points from a curved region to a rectangular grid."""
+    """Map points from a curved region to a rectangular grid, ensuring proper alignment."""
     # Include corners in the curves
     top_curve = np.vstack([corners['top_left'], top_curve, corners['top_right']])
     bottom_curve = np.vstack([corners['bottom_right'], bottom_curve[::-1], corners['bottom_left']])
@@ -44,12 +44,18 @@ def map_curved_to_rectangular(top_curve, right_curve, bottom_curve, left_curve, 
     y_in = np.zeros_like(y_out, dtype=np.float32)
 
     for i in range(output_height):
-        # Interpolate row positions between top and bottom curves
-        top_row = top_interp[:, 0] + (bottom_interp[:, 0] - top_interp[:, 0]) * (i / (output_height - 1))
-        top_col = top_interp[:, 1] + (bottom_interp[:, 1] - top_interp[:, 1]) * (i / (output_height - 1))
+        # Interpolate horizontally for the current row between top and bottom
+        left_boundary_x = left_interp[i, 0]
+        right_boundary_x = right_interp[i, 0]
+        left_boundary_y = left_interp[i, 1]
+        right_boundary_y = right_interp[i, 1]
 
-        x_in[i, :] = top_row
-        y_in[i, :] = top_col
+        # Interpolate along the row
+        row_x = np.linspace(left_boundary_x, right_boundary_x, output_width)
+        row_y = np.linspace(left_boundary_y, right_boundary_y, output_width)
+
+        x_in[i, :] = row_x
+        y_in[i, :] = row_y
 
     return x_in, y_in
 
