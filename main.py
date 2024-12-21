@@ -10,11 +10,13 @@ def parse_curve(curve_points):
     return np.array([[p['x'], p['y']] for p in curve_points])
 
 
+from scipy.interpolate import Akima1DInterpolator
+
 def interpolate_curve(points, num=100):
     x, y = points[:, 0], points[:, 1]
-    t = np.linspace(0, 1, len(points))
-    interp_x = interp1d(t, x, kind='cubic')
-    interp_y = interp1d(t, y, kind='cubic')
+    # Use Akima1DInterpolator for smooth and flexible interpolation
+    interp_x = Akima1DInterpolator(np.linspace(0, 1, len(points)), x)
+    interp_y = Akima1DInterpolator(np.linspace(0, 1, len(points)), y)
     t_new = np.linspace(0, 1, num)
     return np.stack([interp_x(t_new), interp_y(t_new)], axis=-1)
 
