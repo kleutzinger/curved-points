@@ -14,6 +14,7 @@ rerun on its own. Steps needing you open main.lua (LOVE) and continue once you
 close its window; previews (images and video) open in VLC.
 """
 import os
+import shutil
 import subprocess
 
 import click
@@ -26,10 +27,11 @@ REPO = os.path.dirname(os.path.abspath(__file__))
 
 
 class Job:
-    def __init__(self, video, reference, notch, corner_radius):
+    def __init__(self, video, reference, notch, corner_radius, auto_corners=False):
         self.video = os.path.abspath(video)
         self.reference = os.path.abspath(reference)
         self.notch, self.corner_radius = notch, corner_radius
+        self.auto_corners = auto_corners
         stem = os.path.splitext(os.path.basename(video))[0]
         self.dir = os.path.join(os.path.dirname(self.video), stem)
         os.makedirs(self.dir, exist_ok=True)
@@ -71,8 +73,15 @@ class Job:
         if not os.path.exists(self.setup_frame):
             print('making the setup image...')
             cv2.imwrite(self.setup_frame, calibrate.setup_frame(self.video))
-        print('\nIn the LOVE window:\n'
-              '  Corners: right-click the 4 screen corners (middle of each rounded corner, on the screen edge)\n'
+        if self.auto_corners and not os.path.exists(self.setup):
+            print('guessing the screen corners...')
+            calibrate.write_setup(self.setup, calibrate.auto_corners(self.video))
+            corner_help = ('  Corners: already placed automatically. Check each sits at the middle of its rounded\n'
+                           '           corner, on the screen edge; left-drag any that are off (glare or HUD at a\n'
+                           '           corner pulls it inward)\n')
+        else:
+            corner_help = '  Corners: right-click the 4 screen corners (middle of each rounded corner, on the screen edge)\n'
+        print('\nIn the LOVE window:\n' + corner_help +
               '  Glares:  right-click the center of each glare to remove (optional, none is fine)\n'
               '  Export, then close the window.')
         love(self.setup_frame, self.setup)
@@ -145,6 +154,24 @@ class Job:
         if self.render_state(self.output) != 'done' and click.confirm('render the full video now?', default=False):
             self.render_full()
 
+    def reset(self):
+        """Delete everything made for this video (picks, border, scan, fit, renders) to start over."""
+        files = sorted(os.path.relpath(os.path.join(root, f), self.dir)
+                       for root, _, names in os.walk(self.dir) for f in names)
+        if not files:
+            print('nothing to delete')
+            return
+        print(f'This deletes everything in {os.path.relpath(self.dir)}/ (the video itself is kept):')
+        for f in files:
+            print(f'  {f}')
+        print('including your corner/glare picks and any border edits, and rendered videos.')
+        if click.prompt('type DELETE to confirm', default='', show_default=False) != 'DELETE':
+            print('cancelled')
+            return
+        shutil.rmtree(self.dir)
+        os.makedirs(self.dir)
+        print('deleted; starting over')
+
 
 def duration(video):
     cap = cv2.VideoCapture(video)
@@ -192,11 +219,13 @@ def menu(job):
         ('8', 'render full video', tag(job.render_state(job.output))),
         ('9', 'play full video', ''),
         ('a', 'run everything that is not done', ''),
+        ('D', 'delete all work for this video, start over', ''),
         ('q', 'quit', ''),
     ]
     for k, label, state in rows:
         click.echo(f'  {k}  {label:<38} {state}')
-    return click.prompt('choose', default='a', show_default=True).strip().lower()
+    choice = click.prompt('choose', default='a', show_default=True).strip()
+    return choice if choice == 'D' else choice.lower()  # only D is case-sensitive
 
 
 @click.command()
@@ -206,15 +235,18 @@ def menu(job):
 @click.option('--notch', default=0.25, show_default=True,
               help='Fraction of each edge allowed to show black instead of cutting the side in.')
 @click.option('--corner-radius', default=72, show_default=True, help='Corner radius of the clean edge.')
-def main(video, reference, notch, corner_radius):
-    job = Job(video, reference, notch, corner_radius)
+@click.option('--auto-corners/--no-auto-corners', default=True, show_default=True,
+              help='Place the screen corners automatically (a few seconds) before opening LOVE, '
+                   'so you only adjust the ones that are off.')
+def main(video, reference, notch, corner_radius, auto_corners):
+    job = Job(video, reference, notch, corner_radius, auto_corners)
     actions = {
         '1': job.pick_setup, '2': lambda: job.scan(force=job.scan_ok() and click.confirm(
             'scan is up to date; rescan anyway?', default=False)),
         '3': job.edit_border, '4': lambda: job.make_border(redetect=True), '5': job.fit,
         '6': job.show_previews, '7': job.render_preview, '8': job.render_full,
         '9': lambda: play(job.output) if os.path.exists(job.output) else print('no full video yet'),
-        'a': job.run_all,
+        'a': job.run_all, 'D': job.reset,
     }
     while True:
         choice = menu(job)

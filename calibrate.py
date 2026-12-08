@@ -68,6 +68,44 @@ def setup_frame(video_path, n=15):
     return np.median(np.stack(frames), axis=0).astype(np.uint8)
 
 
+def auto_corners(video_path, n=60):
+    """Quick guess at the 4 screen corners (TL, TR, BR, BL) from ~n frames spread over the video.
+
+    The screen is where the picture changes; its extreme points along the
+    diagonals are the corners. Glare or static HUD at a corner makes that
+    corner land too far inward, so these are meant to be checked and adjusted.
+    """
+    cap = cv2.VideoCapture(video_path)
+    dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / cap.get(cv2.CAP_PROP_FPS)
+    acc = acc2 = None
+    k = 0
+    for t in np.linspace(0.02, 0.98, n) * dur:
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+        ok, f = cap.read()
+        if not ok:
+            continue
+        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        acc = g if acc is None else acc + g
+        acc2 = g * g if acc2 is None else acc2 + g * g
+        k += 1
+    std = np.sqrt(np.maximum(acc2 / k - (acc / k) ** 2, 0))
+    region, _ = _screen_region(cv2.GaussianBlur(std, (0, 0), 2))
+    cnts, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    hull = cv2.convexHull(max(cnts, key=cv2.contourArea)).reshape(-1, 2).astype(np.float64)
+    x, y = hull[:, 0], hull[:, 1]
+    return hull[[np.argmin(x + y), np.argmax(x - y), np.argmax(x + y), np.argmin(x - y)]]
+
+
+def write_setup(path, corners, glares=()):
+    """Save corners (TL, TR, BR, BL) + glare centers in the format main.lua loads."""
+    names = ['top_left', 'top_right', 'bottom_right', 'bottom_left']
+    lines = ['corners:'] + [f'  {nm}: {{x: {c[0]:.2f}, y: {c[1]:.2f}}}' for nm, c in zip(names, corners)]
+    lines += ['top:', 'right:', 'bottom:', 'left:', 'glares:']
+    lines += [f'  - {{x: {x:.2f}, y: {y:.2f}}}' for x, y in glares]
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+
+
 def scan_video(video_path, box, matcher, glare_boxes, step_s=0.5, min_inliers=60):
     """One pass over the video, looking only inside the screen box.
 
@@ -80,8 +118,7 @@ def scan_video(video_path, box, matcher, glare_boxes, step_s=0.5, min_inliers=60
     step = max(1, int(round(fps * step_s)))
     acc = acc2 = None
     n = i = 0
-    PR, PV, hit_times = [], [], []
-    best, best_n = None, 0
+    PR, PV, hit_times, hit_frames = [], [], [], []
     crops = [[] for _ in glare_boxes]
     frame_idx = []
     while cap.grab():
@@ -97,15 +134,42 @@ def scan_video(video_path, box, matcher, glare_boxes, step_s=0.5, min_inliers=60
                 PR.append(pr)
                 PV.append(pv + [x0, y0])
                 hit_times.append(i / fps)
-                if len(pr) > best_n:
-                    best, best_n = f.copy(), len(pr)
+                hit_frames.append(f.copy() if len(hit_frames) < 300 else None)
             for k, (gx0, gy0, gx1, gy1) in enumerate(glare_boxes):
                 crops[k].append(f[gy0:gy1, gx0:gx1].copy())
             frame_idx.append(i)
         i += 1
     std = np.sqrt(np.maximum(acc2 / n - (acc / n) ** 2, 0))
-    return {'std': std, 'PR': PR, 'PV': PV, 'hit_times': hit_times, 'best': best,
+    return {'std': std, 'PR': PR, 'PV': PV, 'hit_times': hit_times, 'hit_frames': hit_frames,
             'crops': crops, 'frame_idx': np.array(frame_idx), 'fps': fps}
+
+
+def consistent_css_frames(PR, PV, tol=0.15):
+    """Indices of candidate frames that really are the character select screen.
+
+    A loose match count lets some gameplay frames through. Each real CSS frame
+    maps the reference onto the screen the same way (the camera doesn't move),
+    so fit a homography per frame, drop degenerate ones, and keep the frames
+    whose mapping agrees with the majority to within tol times the screen's
+    size in the video. (A homography can't follow lens curvature, so real
+    frames still differ by a few percent at the edges; false ones by far more.)
+    """
+    gx, gy = np.meshgrid(np.linspace(60, 816, 5), np.linspace(60, 660, 4))
+    probe = np.c_[gx.ravel(), gy.ravel()].reshape(-1, 1, 2)
+    maps = {}
+    for k, (pr, pv) in enumerate(zip(PR, PV)):
+        H, inl = cv2.findHomography(pr, pv, cv2.RANSAC, 5)
+        if H is None or inl.sum() < 30:
+            continue
+        q = cv2.perspectiveTransform(probe, H).reshape(-1, 2)
+        if not np.isfinite(q).all() or cv2.contourArea(cv2.convexHull(q.astype(np.float32))) < 100 * 100:
+            continue  # collapsed or exploded: not a real view of the screen
+        maps[k] = q
+    if not maps:
+        return []
+    med = np.median(np.stack(list(maps.values())), axis=0)
+    limit = tol * np.sqrt(cv2.contourArea(cv2.convexHull(med.astype(np.float32))))
+    return [k for k, q in maps.items() if np.abs(q - med).max() <= limit]
 
 
 SIDES = (('top', 0, 1), ('right', 1, 2), ('bottom', 2, 3), ('left', 3, 0))  # corner index pairs, main.lua order
@@ -471,7 +535,8 @@ def scan_params(video, reference, setup):
     x1, y1 = np.minimum(-((-(corners.max(0) + margin)) // 20) * 20, [W, H]).astype(int)
     box = (int(x0), int(y0), int(x1), int(y1))
     gboxes = deglare.glare_boxes(glares, (H, W))
-    key = _cache_key([video, reference], box, [(round(x, 1), round(y, 1)) for x, y in glares])
+    key = _cache_key([video, reference], box, [(round(x, 1), round(y, 1)) for x, y in glares],
+                     'scan-v3')  # bump when the scan's results change meaning
     return corners, glares, box, gboxes, key
 
 
@@ -498,8 +563,16 @@ def scan_step(video, reference, setup, cache, glare_out, force=False):
         sc = scan_video(video, box, Matcher(ref), gboxes)
         if not sc['PR']:
             raise click.ClickException('no character select frames found in the video')
-        std, best, hit_times = sc['std'], sc['best'], np.array(sc['hit_times'])
-        pr, pv = np.vstack(sc['PR']), np.vstack(sc['PV'])
+        good = consistent_css_frames(sc['PR'], sc['PV'])
+        dropped = [t for k, t in enumerate(sc['hit_times']) if k not in good]
+        if dropped:
+            print('  ignoring false character select matches at ' + ', '.join(f'{t:.1f}s' for t in dropped))
+        if not good:
+            raise click.ClickException('no consistent character select frames found in the video')
+        std, hit_times = sc['std'], np.array([sc['hit_times'][k] for k in good])
+        pr, pv = np.vstack([sc['PR'][k] for k in good]), np.vstack([sc['PV'][k] for k in good])
+        best = sc['hit_frames'][max((k for k in good if sc['hit_frames'][k] is not None),
+                                    key=lambda k: len(sc['PR'][k]))]
         gm = None
         if glares:
             print('fitting glare...')
