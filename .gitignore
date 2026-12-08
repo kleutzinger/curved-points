@@ -9,3 +9,11 @@ __pycache__/
 /vids/setup_frame.png
 /vids/scan_cache.npz
 /vids/glare.npz
+# per-video folders made by run.py: keep setup.yaml/border.yaml, ignore generated files
+/vids/*/setup_frame.png
+/vids/*/scan_cache.npz
+/vids/*/calibration.npz
+/vids/*/glare.npz
+/vids/*/debug
+/vids/*/*.mp4
+.venv/

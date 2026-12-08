@@ -1,0 +1,236 @@
+"""Unwarp a CRT video from one menu: python run.py vids/SOME_VIDEO.mp4
+
+Everything for a video lives in a folder next to it (vids/SOME_VIDEO/):
+  setup.yaml        screen corners + glare centers you pick in main.lua
+  border.yaml       screen border (auto-detected, editable in main.lua)
+  scan_cache.npz    the one slow pass over the video
+  calibration.npz   the warp
+  glare.npz         glare model (only if glares were picked)
+  debug/            preview images
+  preview.mp4, SOME_VIDEO_unwarped.mp4
+
+Each step shows whether it's done, out of date or still to do, and can be
+rerun on its own. Steps needing you open main.lua (LOVE) and continue once you
+close its window; previews open in feh (images) and mpv (video).
+"""
+import os
+import subprocess
+
+import click
+import cv2
+
+import calibrate
+import unwarp_video
+
+REPO = os.path.dirname(os.path.abspath(__file__))
+
+
+class Job:
+    def __init__(self, video, reference, notch, corner_radius):
+        self.video = os.path.abspath(video)
+        self.reference = os.path.abspath(reference)
+        self.notch, self.corner_radius = notch, corner_radius
+        stem = os.path.splitext(os.path.basename(video))[0]
+        self.dir = os.path.join(os.path.dirname(self.video), stem)
+        os.makedirs(self.dir, exist_ok=True)
+        p = lambda name: os.path.join(self.dir, name)
+        self.setup, self.setup_frame, self.border = p('setup.yaml'), p('setup_frame.png'), p('border.yaml')
+        self.cache, self.calibration, self.glare = p('scan_cache.npz'), p('calibration.npz'), p('glare.npz')
+        self.debug, self.preview, self.output = p('debug'), p('preview.mp4'), p(f'{stem}_unwarped.mp4')
+
+    # ---- status ----
+    @staticmethod
+    def _mtime(path):
+        return os.path.getmtime(path) if os.path.exists(path) else None
+
+    def setup_ok(self):
+        try:
+            calibrate.read_setup(self.setup)
+            return True
+        except Exception:
+            return False
+
+    def scan_ok(self):
+        return self.setup_ok() and calibrate.scan_is_current(self.video, self.reference, self.setup, self.cache)
+
+    def fit_state(self):
+        t = self._mtime(self.calibration)
+        if t is None:
+            return 'todo'
+        deps = [self._mtime(x) for x in (self.cache, self.border)]
+        return 'done' if self.scan_ok() and all(d is not None and d <= t for d in deps) else 'out of date'
+
+    def render_state(self, path):
+        t, c = self._mtime(path), self._mtime(self.calibration)
+        if t is None:
+            return 'todo'
+        return 'done' if c is not None and c <= t else 'out of date'
+
+    # ---- steps ----
+    def pick_setup(self):
+        if not os.path.exists(self.setup_frame):
+            print('making the setup image...')
+            cv2.imwrite(self.setup_frame, calibrate.setup_frame(self.video))
+        print('\nIn the LOVE window:\n'
+              '  Corners: right-click the 4 screen corners (middle of each rounded corner, on the screen edge)\n'
+              '  Glares:  right-click the center of each glare to remove (optional, none is fine)\n'
+              '  Export, then close the window.')
+        love(self.setup_frame, self.setup)
+        if not self.setup_ok():
+            print(f'! {self.setup} needs all 4 corners; pick again')
+
+    def scan(self, force=False):
+        self.require_setup()
+        return calibrate.scan_step(self.video, self.reference, self.setup, self.cache, self.glare, force=force)
+
+    def make_border(self, redetect=False):
+        return calibrate.border_step(self.scan(), self.border, redetect)
+
+    def edit_border(self):
+        if not os.path.exists(self.border):
+            self.make_border()
+        print('\nIn the LOVE window: left-drag points onto the screen edge, Export, then close the window.')
+        love(self.setup_frame, self.border)
+
+    def fit(self, show=True):
+        scan = self.scan()
+        outline = calibrate.border_step(scan, self.border)
+        paths = calibrate.fit_step(self.video, self.reference, scan, outline, self.calibration, self.debug,
+                                   self.glare, self.notch, self.corner_radius)
+        if show:
+            view_images(paths)
+
+    def show_previews(self):
+        paths = sorted(os.path.join(self.debug, f) for f in os.listdir(self.debug)) if os.path.isdir(self.debug) else []
+        if not paths:
+            print('no preview images yet: run the fit first')
+            return
+        # border first, then the character select check, then gameplay
+        order = lambda p: (0 if 'border' in p else 1 if 'css' in p else 2, p)
+        view_images(sorted(paths, key=order))
+
+    def require_fit(self):
+        if self.fit_state() != 'done':
+            print('fit is not up to date; fitting first')
+            self.fit(show=False)
+
+    def require_setup(self):
+        if not self.setup_ok():
+            raise click.ClickException('pick the screen corners first (step 1)')
+
+    def render_preview(self):
+        self.require_fit()
+        dur = duration(self.video)
+        default = calibrate.preview_times(self.video)[1]
+        start = click.prompt('  start at (seconds)', default=default, type=float)
+        length = click.prompt('  length (seconds)', default=20.0, type=float)
+        unwarp_video.render(self.video, self.calibration, self.preview, seconds=min(length, dur - start),
+                            start=start, glare_path=self.glare)
+        play(self.preview)
+
+    def render_full(self):
+        self.require_fit()
+        print(f'rendering all {duration(self.video) / 60:.1f} min (roughly real time, ~2x longer with glare removal)')
+        unwarp_video.render(self.video, self.calibration, self.output, glare_path=self.glare)
+        print(f'done: {self.output}')
+
+    def run_all(self):
+        if not self.setup_ok():
+            self.pick_setup()
+            self.require_setup()
+        if not self.scan_ok():
+            self.scan()
+        if self.fit_state() != 'done':
+            self.fit()
+        if self.render_state(self.output) != 'done' and click.confirm('render the full video now?', default=False):
+            self.render_full()
+
+
+def duration(video):
+    cap = cv2.VideoCapture(video)
+    return cap.get(cv2.CAP_PROP_FRAME_COUNT) / cap.get(cv2.CAP_PROP_FPS)
+
+
+def love(image, yaml_path):
+    subprocess.run(['love', REPO, os.path.abspath(image), os.path.abspath(yaml_path)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def view_images(paths):
+    print('opening previews in feh (arrows to flip, q to close)')
+    subprocess.Popen(['feh', '--scale-down', '--auto-zoom', '--draw-filename', *paths],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def play(path):
+    subprocess.Popen(['mpv', '--loop-file=inf', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+STATE_COLORS = {'done': 'green', 'todo': 'yellow', 'out of date': 'red'}
+
+
+def tag(state):
+    return click.style(f'[{state}]', fg=STATE_COLORS.get(state, 'white'))
+
+
+def menu(job):
+    rel = lambda p: os.path.relpath(p)
+    border_state = 'done' if os.path.exists(job.border) else 'todo'
+    glare_note = ''
+    if job.setup_ok():
+        n = len(calibrate.read_setup(job.setup)[1])
+        glare_note = f' ({n} glare{"s" * (n != 1)} picked)'
+    click.echo(f'\n{click.style("curved-points", bold=True)}  {rel(job.video)}  ->  {rel(job.dir)}/')
+    rows = [
+        ('1', 'pick screen corners & glares (LOVE)', tag('done' if job.setup_ok() else 'todo') + glare_note),
+        ('2', 'scan video (slow, cached)', tag('done' if job.scan_ok() else 'todo')),
+        ('3', 'edit border (LOVE)', tag(border_state)),
+        ('4', 'redetect border (discard edits)', ''),
+        ('5', 'fit warp + show previews', tag(job.fit_state())),
+        ('6', 'show previews again', ''),
+        ('7', 'render a preview clip + play it', tag(job.render_state(job.preview))),
+        ('8', 'render full video', tag(job.render_state(job.output))),
+        ('9', 'play full video', ''),
+        ('a', 'run everything that is not done', ''),
+        ('q', 'quit', ''),
+    ]
+    for k, label, state in rows:
+        click.echo(f'  {k}  {label:<38} {state}')
+    return click.prompt('choose', default='a', show_default=True).strip().lower()
+
+
+@click.command()
+@click.argument('video', type=click.Path(exists=True, dir_okay=False))
+@click.option('--reference', default=os.path.join(REPO, 'vids', 'css_reference.png'), show_default=True,
+              help='Clean character select screen image.')
+@click.option('--notch', default=0.25, show_default=True,
+              help='Fraction of each edge allowed to show black instead of cutting the side in.')
+@click.option('--corner-radius', default=72, show_default=True, help='Corner radius of the clean edge.')
+def main(video, reference, notch, corner_radius):
+    job = Job(video, reference, notch, corner_radius)
+    actions = {
+        '1': job.pick_setup, '2': lambda: job.scan(force=job.scan_ok() and click.confirm(
+            'scan is up to date; rescan anyway?', default=False)),
+        '3': job.edit_border, '4': lambda: job.make_border(redetect=True), '5': job.fit,
+        '6': job.show_previews, '7': job.render_preview, '8': job.render_full,
+        '9': lambda: play(job.output) if os.path.exists(job.output) else print('no full video yet'),
+        'a': job.run_all,
+    }
+    while True:
+        choice = menu(job)
+        if choice in ('q', 'quit', 'exit'):
+            return
+        action = actions.get(choice)
+        if action is None:
+            click.echo('?')
+            continue
+        try:
+            action()
+        except click.ClickException as e:
+            click.echo(click.style(f'! {e.format_message()}', fg='red'))
+        except click.Abort:
+            click.echo()
+
+
+if __name__ == '__main__':
+    main()
