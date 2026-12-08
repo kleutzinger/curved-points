@@ -2,7 +2,7 @@
 
 Unwarp phone videos of Melee on a CRT into flat 73:60 video.
 
-Needs [uv](https://docs.astral.sh/uv/), plus `love`, `feh`, `mpv` and `ffmpeg` on the PATH.
+Needs [uv](https://docs.astral.sh/uv/), plus `love`, `vlc` and `ffmpeg` on the PATH.
 
 ```
 uv sync

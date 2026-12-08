@@ -11,7 +11,7 @@ Everything for a video lives in a folder next to it (vids/SOME_VIDEO/):
 
 Each step shows whether it's done, out of date or still to do, and can be
 rerun on its own. Steps needing you open main.lua (LOVE) and continue once you
-close its window; previews open in feh (images) and mpv (video).
+close its window; previews (images and video) open in VLC.
 """
 import os
 import subprocess
@@ -157,13 +157,13 @@ def love(image, yaml_path):
 
 
 def view_images(paths):
-    print('opening previews in feh (arrows to flip, q to close)')
-    subprocess.Popen(['feh', '--scale-down', '--auto-zoom', '--draw-filename', *paths],
+    print('opening previews in VLC (n / p for next / previous image)')
+    subprocess.Popen(['vlc', '--image-duration=-1', '--no-video-title-show', *paths],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def play(path):
-    subprocess.Popen(['mpv', '--loop-file=inf', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen(['vlc', '--loop', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 STATE_COLORS = {'done': 'green', 'todo': 'yellow', 'out of date': 'red'}
