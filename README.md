@@ -2,6 +2,8 @@
 
 Unwarp phone videos of Melee on a CRT into flat 73:60 video.
 
+![phone frame on the left, unwarped and deglared frame on the right](docs/before_after.jpg)
+
 Needs [uv](https://docs.astral.sh/uv/), plus `love`, `vlc` and `ffmpeg` on the PATH.
 
 ```
@@ -19,6 +21,25 @@ yourself.
 
 The video needs a few seconds of the character select screen: it's matched
 against a clean one to work out the warp.
+
+## How it works
+
+The screen border (green) is fitted with smooth curves between the four
+corners (red).
+The glare centers you pick (cyan) mark the reflections to remove.
+
+![fitted screen border on a phone frame](docs/border.jpg)
+
+The character select screen is unwarped and matched against a clean capture
+to fit the warp. Here the unwarped frame is blended over the reference: where
+they line up, the warp is right.
+
+![unwarped character select blended over the clean reference](docs/css_vs_reference.jpg)
+
+The fit step writes preview images of gameplay to `vids/SOME_VIDEO/debug/`,
+without and with glare removal:
+
+![gameplay without and with glare removal](docs/glare.jpg)
 
 ## Layout
 
