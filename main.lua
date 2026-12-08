@@ -37,6 +37,7 @@ function love.load(args)
 		right = {},
 		bottom = {},
 		left = {},
+		glares = {}, -- centers of glare spots to remove
 		mode = "corners",
 		panSpeed = 400, -- pixels per second
 		buttons = {
@@ -45,6 +46,7 @@ function love.load(args)
 			{ text = "Right", mode = "right", x = 0, w = 100 },
 			{ text = "Bottom", mode = "bottom", x = 0, w = 100 },
 			{ text = "Left", mode = "left", x = 0, w = 100 },
+			{ text = "Glares", mode = "glares", x = 0, w = 100 },
 			{ text = "Export", mode = "export", x = 0, w = 100 },
 			{ text = "Load", mode = "load", x = 0, w = 100 },
 		},
@@ -181,7 +183,7 @@ function love.mousepressed(x, y, button)
 		local worldX = (x - state.offsetX) / state.scale
 		local worldY = (y - state.offsetY) / state.scale
 		local best, bestDist = nil, 12 / state.scale
-		for _, name in ipairs({ "corners", "top", "right", "bottom", "left" }) do
+		for _, name in ipairs({ "corners", "top", "right", "bottom", "left", "glares" }) do
 			for i, p in ipairs(state[name]) do
 				local d = math.sqrt((p.x - worldX) ^ 2 + (p.y - worldY) ^ 2)
 				if d < bestDist then
@@ -228,6 +230,8 @@ function love.mousepressed(x, y, button)
 			table.insert(state.bottom, { x = worldX, y = worldY })
 		elseif state.mode == "left" then
 			table.insert(state.left, { x = worldX, y = worldY })
+		elseif state.mode == "glares" then
+			table.insert(state.glares, { x = worldX, y = worldY })
 		end
 	end
 end
@@ -316,6 +320,16 @@ function love.draw()
 		connectToCorners(state.left, 4, 1)
 	end
 
+	-- Glare centers: white X in a cyan ring
+	for _, p in ipairs(state.glares) do
+		local r = 8 / state.scale
+		love.graphics.setColor(0, 1, 1, 1)
+		love.graphics.circle("line", p.x, p.y, r * 1.5)
+		love.graphics.setColor(1, 1, 1, 1)
+		love.graphics.line(p.x - r, p.y - r, p.x + r, p.y + r)
+		love.graphics.line(p.x - r, p.y + r, p.x + r, p.y - r)
+	end
+
 	love.graphics.pop()
 
 	-- Draw UI elements
@@ -346,6 +360,7 @@ function parseYAML(content)
 		right = {},
 		bottom = {},
 		left = {},
+		glares = {},
 	}
 
 	local section = nil
@@ -364,6 +379,8 @@ function parseYAML(content)
 			section = "bottom"
 		elseif line:match("^left:") then
 			section = "left"
+		elseif line:match("^glares:") then
+			section = "glares"
 		-- Parse points
 		elseif line:match("^%s*-?%s*{") or line:match("^%s*[%w_]+:%s*{") then
 			local x = tonumber(line:match("x:%s*([%d%.%-]+)"))
@@ -413,6 +430,7 @@ function importYAML()
 	state.right = data.right
 	state.bottom = data.bottom
 	state.left = data.left
+	state.glares = data.glares
 
 	print("Points loaded from YAML file")
 end
@@ -438,6 +456,7 @@ function exportToYAML()
 	exportEdge("right", state.right)
 	exportEdge("bottom", state.bottom)
 	exportEdge("left", state.left)
+	exportEdge("glares", state.glares)
 
 	if state.yamlPath then
 		local f, err = io.open(state.yamlPath, "w")

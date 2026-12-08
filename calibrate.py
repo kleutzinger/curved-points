@@ -2,11 +2,15 @@
 
 The camera is assumed to stay put for the whole video. The pipeline:
 
-1. Auto-detect the CRT screen: the game picture changes constantly while the
-   bezel doesn't, so per-pixel variation across sampled frames lights up the
-   screen. Its convex hull is the visible-screen border.
-2. Find CSS frames by matching SIFT features against the reference image, and
-   pool matches from all of them.
+0. Setup (first run): a human picks the 4 screen corners and the center of
+   each glare in main.lua, saved as vids/setup.yaml.
+1. One pass over the video, inside the screen only: per-pixel variation (the
+   game picture changes while the bezel doesn't, so this lights up the
+   screen), character select (CSS) matches against the reference image, and
+   crops around each glare. The result is cached.
+2. Border: the varying region's convex hull plus the picked corners, saved as
+   vids/border.yaml (used as-is if it already exists, e.g. hand-edited).
+   Glare: fitted by deglare.py and saved as vids/glare.npz.
 3. Fit a model mapping video pixels -> reference pixels:
    radial lens/CRT distortion (k1, k2, centre) followed by a homography.
    Stage 1 uses only feature matches. Stage 2 adds the detected border: the TV
@@ -15,6 +19,7 @@ The camera is assumed to stay put for the whole video. The pipeline:
 4. Invert the model into a dense lookup table (reference pixel -> video pixel)
    and save it, along with debug images.
 """
+import hashlib
 import os
 
 import click
@@ -25,28 +30,90 @@ from scipy.interpolate import CubicSpline, griddata
 from scipy.ndimage import binary_fill_holes
 from scipy.optimize import least_squares
 
+import deglare
+
 OUT_W, OUT_H = 876, 720  # Melee's true 73:60 display shape
 
 
-def detect_border(video_path, step_s=0.5):
-    """Detect the visible CRT screen from per-pixel variation over time.
+def read_setup(path):
+    """Screen corners (TL, TR, BR, BL) and glare centers picked in main.lua."""
+    with open(path) as f:
+        d = yaml.safe_load(f) or {}
+    c = d.get('corners') or {}
+    names = ['top_left', 'top_right', 'bottom_right', 'bottom_left']
+    if not all(n in c for n in names):
+        raise click.ClickException(f'{path} needs all 4 corners')
+    pts = np.array([[c[n]['x'], c[n]['y']] for n in names], dtype=np.float64)
+    # main.lua names corners by click order; sort them by position so any order works
+    x, y = pts[:, 0], pts[:, 1]
+    order = [np.argmin(x + y), np.argmax(x - y), np.argmax(x + y), np.argmin(x - y)]
+    if len(set(order)) < 4:
+        raise click.ClickException(f'{path}: corners should be 4 distinct screen corners')
+    corners = pts[order]
+    glares = [(g['x'], g['y']) for g in (d.get('glares') or [])]
+    return corners, glares
 
-    Returns the screen outline (convex hull, in video pixels) and the mean frame.
-    """
+
+def setup_frame(video_path, n=15):
+    """Median of frames spread across the video: steady bezel and glare, no game motion."""
     cap = cv2.VideoCapture(video_path)
-    step = max(1, int(round(cap.get(cv2.CAP_PROP_FPS) * step_s)))
-    acc = acc2 = acc_c = None
+    dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / cap.get(cv2.CAP_PROP_FPS)
+    frames = []
+    for t in np.linspace(0.05, 0.95, n) * dur:
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+        ok, f = cap.read()
+        if ok:
+            frames.append(f)
+    return np.median(np.stack(frames), axis=0).astype(np.uint8)
+
+
+def scan_video(video_path, box, matcher, glare_boxes, step_s=0.5, min_inliers=60):
+    """One pass over the video, looking only inside the screen box.
+
+    Collects per-pixel variation (for the border), character select matches,
+    and small crops around each picked glare.
+    """
+    x0, y0, x1, y1 = box
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    step = max(1, int(round(fps * step_s)))
+    acc = acc2 = None
     n = i = 0
+    PR, PV, hit_times = [], [], []
+    best, best_n = None, 0
+    crops = [[] for _ in glare_boxes]
+    frame_idx = []
     while cap.grab():
         if i % step == 0:
             _, f = cap.retrieve()
-            g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            c = f[y0:y1, x0:x1]
+            g = cv2.cvtColor(c, cv2.COLOR_BGR2GRAY).astype(np.float32)
             acc = g if acc is None else acc + g
             acc2 = g * g if acc2 is None else acc2 + g * g
-            acc_c = f.astype(np.float32) if acc_c is None else acc_c + f
             n += 1
+            pr, pv = matcher.match(c)
+            if len(pr) >= min_inliers:
+                PR.append(pr)
+                PV.append(pv + [x0, y0])
+                hit_times.append(i / fps)
+                if len(pr) > best_n:
+                    best, best_n = f.copy(), len(pr)
+            for k, (gx0, gy0, gx1, gy1) in enumerate(glare_boxes):
+                crops[k].append(f[gy0:gy1, gx0:gx1].copy())
+            frame_idx.append(i)
         i += 1
     std = np.sqrt(np.maximum(acc2 / n - (acc / n) ** 2, 0))
+    return {'std': std, 'PR': PR, 'PV': PV, 'hit_times': hit_times, 'best': best,
+            'crops': crops, 'frame_idx': np.array(frame_idx), 'fps': fps}
+
+
+def border_from_std(std, box, corners):
+    """Visible screen outline from per-pixel variation, with the picked corners included.
+
+    The game picture changes constantly while the bezel doesn't. Glare and the
+    static HUD leave dents, which the convex hull removes; adding the picked
+    corners keeps glare near a corner from cutting the corner off.
+    """
     s8 = cv2.normalize(cv2.GaussianBlur(std, (0, 0), 3), None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     _, m = cv2.threshold(s8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     _, lab, stats, _ = cv2.connectedComponentsWithStats(m)
@@ -54,9 +121,9 @@ def detect_border(video_path, step_s=0.5):
     filled = binary_fill_holes(lab == biggest).astype(np.uint8) * 255
     filled = cv2.morphologyEx(filled, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8))
     cnts, _ = cv2.findContours(filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    # The screen is convex: the hull removes notches from glare and static HUD
-    hull = cv2.convexHull(max(cnts, key=cv2.contourArea))
-    return hull.reshape(-1, 2).astype(np.float64), (acc_c / n).astype(np.uint8)
+    pts = max(cnts, key=cv2.contourArea).reshape(-1, 2) + np.array([box[0], box[1]])
+    pts = np.vstack([pts, corners]).astype(np.float32)
+    return cv2.convexHull(pts).reshape(-1, 2).astype(np.float64)
 
 
 def write_border_yaml(outline, path, per_edge=6):
@@ -129,25 +196,6 @@ class Matcher:
             return np.empty((0, 2)), np.empty((0, 2))
         inl = inl.ravel().astype(bool)
         return pr[inl], pv[inl]
-
-
-def find_css_matches(video_path, matcher, step_s=0.5, min_inliers=60):
-    """Scan the video and pool matches from every frame that looks like the CSS."""
-    cap = cv2.VideoCapture(video_path)
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    step = max(1, int(round(fps * step_s)))
-    PR, PV, hits = [], [], []
-    i = 0
-    while cap.grab():
-        if i % step == 0:
-            _, f = cap.retrieve()
-            pr, pv = matcher.match(f)
-            if len(pr) >= min_inliers:
-                PR.append(pr)
-                PV.append(pv)
-                hits.append((i / fps, len(pr), f))
-        i += 1
-    return PR, PV, hits
 
 
 class Model:
@@ -249,70 +297,138 @@ def rounded_rect_mask(shape, x0, x1, y0, y1, r):
     return mask > 0
 
 
-def clean_edges(mx, my, radius):
-    """Trim the output to the largest rounded rectangle inside the visible area.
+def clean_edges(mx, my, radius, notch=0.0):
+    """Trim the output to a rounded rectangle.
 
-    Starts from the bounding box and moves in whichever sides still poke
-    outside the visible picture, so each side gives up as little as possible.
+    notch = 0: the largest rounded rectangle fully inside the visible area.
+    Each side moves in until nothing it encloses is outside the picture.
+
+    notch > 0: each side is placed so that only that fraction of its length is
+    cut by the TV's edge. Where the TV hides more (e.g. one corner), a small
+    black notch shows instead of the whole side moving in.
     """
     inside = mx >= 0
     ys, xs = np.nonzero(inside)
     x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
-    while True:
+    if notch <= 0:
+        while True:
+            rr = rounded_rect_mask(inside.shape, x0, x1, y0, y1, radius)
+            vy, vx = np.nonzero(rr & ~inside)
+            if len(vx) == 0:
+                break
+            # blame each bad pixel on the side it is closest to
+            d = np.c_[vx - x0, x1 - vx, vy - y0, y1 - vy]
+            hit = np.bincount(np.argmin(d, axis=1), minlength=4) > 0
+            x0, x1, y0, y1 = x0 + hit[0], x1 - hit[1], y0 + hit[2], y1 - hit[3]
+    else:
+        q = 100 * notch
+        for _ in range(3):  # sides depend on each other's extent; settles quickly
+            r = int(min(radius, (x1 - x0) // 2, (y1 - y0) // 2))
+            rows = inside[y0 + r:y1 - r + 1]
+            cols = inside[:, x0 + r:x1 - r + 1]
+            rows, cols = rows[rows.any(1)], cols[:, cols.any(0)]
+            left = np.argmax(rows, axis=1)
+            right = inside.shape[1] - 1 - np.argmax(rows[:, ::-1], axis=1)
+            top = np.argmax(cols, axis=0)
+            bottom = inside.shape[0] - 1 - np.argmax(cols[::-1], axis=0)
+            x0, x1 = int(np.percentile(left, 100 - q)), int(np.percentile(right, q))
+            y0, y1 = int(np.percentile(top, 100 - q)), int(np.percentile(bottom, q))
         rr = rounded_rect_mask(inside.shape, x0, x1, y0, y1, radius)
-        vy, vx = np.nonzero(rr & ~inside)
-        if len(vx) == 0:
-            break
-        # blame each bad pixel on the side it is closest to
-        d = np.c_[vx - x0, x1 - vx, vy - y0, y1 - vy]
-        hit = np.bincount(np.argmin(d, axis=1), minlength=4) > 0
-        x0, x1, y0, y1 = x0 + hit[0], x1 - hit[1], y0 + hit[2], y1 - hit[3]
     mx, my = mx.copy(), my.copy()
-    mx[~rr] = -1
-    my[~rr] = -1
-    return mx, my, (int(x0), int(x1), int(y0), int(y1))
+    keep = rr & inside
+    mx[~keep] = -1
+    my[~keep] = -1
+    return mx, my, (int(x0), int(x1), int(y0), int(y1)), float((rr & ~inside).sum() / rr.sum())
+
+
+def _cache_key(paths, *values):
+    """Changes when anything the video scan depends on changes."""
+    h = hashlib.sha1()
+    for path in paths:
+        st = os.stat(path)
+        h.update(f'{path}:{st.st_size}:{st.st_mtime_ns}'.encode())
+    h.update(repr(values).encode())
+    return h.hexdigest()
 
 
 @click.command()
 @click.option('--video', default='vids/VID_20261107_160722.mp4', help='CRT video to calibrate.')
 @click.option('--reference', default='vids/css_reference.png', help='Clean character select screen.')
-@click.option('--out', default='vids/calibration.npz', help='Where to save the lookup table.')
-@click.option('--debug-dir', default='vids/debug', help='Where to write debug images.')
+@click.option('--setup', default='vids/setup.yaml', help='Corners + glare centers picked in main.lua.')
 @click.option('--border', default='vids/border.yaml',
               help='Screen border (corners + edge points). Auto-detected if missing; edit it in main.lua.')
 @click.option('--redetect', is_flag=True, help='Overwrite --border with a fresh auto-detection.')
+@click.option('--out', default='vids/calibration.npz', help='Where to save the lookup table.')
+@click.option('--glare-out', default='vids/glare.npz', help='Where to save the glare model.')
+@click.option('--debug-dir', default='vids/debug', help='Where to write debug images.')
+@click.option('--notch', default=0.25, show_default=True,
+              help='Fraction of each edge allowed to show black where the TV hides the picture, '
+                   'instead of cutting that whole side in. 0 = never show black.')
 @click.option('--corner-radius', default=72, show_default=True,
               help='Corner radius (output px) of the clean rounded-rectangle edge.')
 @click.option('--exact-edge', is_flag=True,
               help="Keep the bezel's exact (wavy) edge instead of trimming to a clean rounded rectangle.")
-def main(video, reference, out, debug_dir, border, redetect, corner_radius, exact_edge):
+def main(video, reference, setup, border, redetect, out, glare_out, debug_dir, notch, corner_radius, exact_edge):
     os.makedirs(debug_dir, exist_ok=True)
+    vdir = os.path.dirname(setup) or '.'
 
-    # Step 1: propose a border and stop so a human can check it
-    if redetect or not os.path.exists(border):
-        print('detecting screen border...')
-        hull, mean = detect_border(video)
-        write_border_yaml(hull, border)
-        frame_path = os.path.join(os.path.dirname(border) or '.', 'border_frame.png')
-        cv2.imwrite(frame_path, mean)
-        print(f'\nwrote {border}. Check it, drag any points glare pulled inward onto the real edge, click Export:')
-        print(f'  love . {frame_path} {border}')
-        print('then run this again to fit.')
+    # Step 1: a human picks the screen corners and glare centers
+    if not os.path.exists(setup):
+        frame_path = os.path.join(vdir, 'setup_frame.png')
+        cv2.imwrite(frame_path, setup_frame(video))
+        print(f'Pick the 4 screen corners (Corners) and the center of each glare to remove (Glares, can be none),')
+        print(f'then click Export:\n  love . {frame_path} {setup}\nthen run this again.')
         return
+    corners, glares = read_setup(setup)
+    print(f'setup: {len(glares)} glare(s) to remove')
 
-    # Step 2: fit using the (possibly hand-corrected) border
+    # Step 2: one pass over the video (cached: rerunning after editing the border is quick)
+    cap = cv2.VideoCapture(video)
+    W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    margin = 60  # screen edges bulge out past the corners; rounding to 20 px keeps small
+    #              corner adjustments from invalidating the cache
+    x0, y0 = np.maximum((corners.min(0) - margin) // 20 * 20, 0).astype(int)
+    x1, y1 = np.minimum(-((-(corners.max(0) + margin)) // 20) * 20, [W, H]).astype(int)
+    box = (int(x0), int(y0), int(x1), int(y1))
+    gboxes = deglare.glare_boxes(glares, (H, W))
+    cache = os.path.join(vdir, 'scan_cache.npz')
+    key = _cache_key([video, reference], box, [(round(x, 1), round(y, 1)) for x, y in glares])
     ref = cv2.resize(cv2.imread(reference), (OUT_W, OUT_H), interpolation=cv2.INTER_CUBIC)
+    if os.path.exists(cache) and str(np.load(cache)['key']) == key:
+        print('using cached video scan')
+        c = np.load(cache)
+        std, best = c['std'], c['best']
+        pr, pv, hit_times = c['pr'], c['pv'], c['hit_times']
+    else:
+        print('scanning video...')
+        sc = scan_video(video, box, Matcher(ref), gboxes)
+        if not sc['PR']:
+            raise click.ClickException('no character select frames found')
+        std, best, hit_times = sc['std'], sc['best'], np.array(sc['hit_times'])
+        pr, pv = np.vstack(sc['PR']), np.vstack(sc['PV'])
+        if glares:
+            print('fitting glare...')
+            gm = deglare.fit(sc['crops'], gboxes, glares, sc['frame_idx'], sc['fps'])
+            if gm is not None:
+                np.savez_compressed(glare_out, **gm)
+                print(f'  saved {glare_out}')
+        if not glares or gm is None:
+            if os.path.exists(glare_out):
+                os.remove(glare_out)
+        del sc
+        np.savez_compressed(cache, key=key, std=std, best=best, pr=pr, pv=pv,
+                            hit_times=hit_times)
+    print(f'  character select at ' + ', '.join(f'{t:.1f}s' for t in hit_times))
+
+    # Step 3: border (auto unless border.yaml exists, e.g. hand-edited)
+    if redetect or not os.path.exists(border):
+        write_border_yaml(border_from_std(std, box, corners), border)
+        print(f'wrote auto-detected border to {border} (edit: love . {os.path.join(vdir, "setup_frame.png")} {border})')
+    else:
+        print(f'using border from {border}')
     outline = read_border_yaml(border)
-    print(f'using border from {border}')
 
-    print('finding character select frames...')
-    PR, PV, hits = find_css_matches(video, Matcher(ref))
-    if not hits:
-        raise click.ClickException('no character select frames found')
-    print(f'  {len(hits)} frames at ' + ', '.join(f'{t:.1f}s' for t, _, _ in hits))
-    pr, pv = np.vstack(PR), np.vstack(PV)
-    best = max(hits, key=lambda x: x[1])[2]
-
+    # Step 4: fit
     print('fitting...')
     model = Model(best.shape)
     p, stats = fit_model(model, pr, pv, outline, best.shape)
@@ -323,26 +439,37 @@ def main(video, reference, out, debug_dir, border, redetect, corner_radius, exac
     mx, my = build_lut(model, p, outline_mask(outline, best.shape), OUT_W, OUT_H)
     if not exact_edge:
         before = (mx >= 0).sum()
-        mx, my, (x0, x1, y0, y1) = clean_edges(mx, my, corner_radius)
-        print(f'  clean edge: x {x0}..{x1}, y {y0}..{y1}, radius {corner_radius} '
-              f'(trims {100 * (1 - (mx >= 0).sum() / before):.1f}% of visible pixels)')
+        mx, my, (x0, x1, y0, y1), black = clean_edges(mx, my, corner_radius, notch)
+        print(f'  clean edge: x {x0}..{x1}, y {y0}..{y1}, radius {corner_radius}, notch {notch} '
+              f'(trims {100 * (1 - (mx >= 0).sum() / before):.1f}% of visible pixels, '
+              f'{100 * black:.1f}% of the frame shows black notch)')
     np.savez_compressed(out, map_x=mx, map_y=my, params=p)
     print(f'saved {out}')
 
     # Verification images
     dbg = best.copy()
     cv2.polylines(dbg, [outline.round().astype(np.int32)], True, (0, 255, 0), 2)
+    for x, y in corners:
+        cv2.circle(dbg, (int(x), int(y)), 6, (0, 0, 255), -1)
+    for x, y in glares:
+        cv2.drawMarker(dbg, (int(x), int(y)), (255, 255, 0), cv2.MARKER_TILTED_CROSS, 14, 2)
     cv2.imwrite(f'{debug_dir}/border.png', dbg)
     warped = cv2.remap(best, mx, my, cv2.INTER_LINEAR, borderValue=0)
     cv2.imwrite(f'{debug_dir}/css_unwarped.png', warped)
     cv2.imwrite(f'{debug_dir}/css_vs_reference.png', cv2.addWeighted(warped, 0.5, ref, 0.5, 0))
+    dg = deglare.Deglarer(glare_out) if os.path.exists(glare_out) else None
     cap = cv2.VideoCapture(video)
+    fps = cap.get(cv2.CAP_PROP_FPS)
     for t in (30, 60, 140, 200):
         cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
         ok, f = cap.read()
-        if ok:
-            cv2.imwrite(f'{debug_dir}/gameplay_{t}s.png', cv2.remap(f, mx, my, cv2.INTER_LINEAR, borderValue=0))
-    print(f'verification images in {debug_dir}/')
+        if not ok:
+            continue
+        img = cv2.remap(f, mx, my, cv2.INTER_LINEAR, borderValue=0)
+        if dg is not None:
+            img = np.hstack([img, cv2.remap(dg.apply(f, int(round(t * fps))), mx, my, cv2.INTER_LINEAR, borderValue=0)])
+        cv2.imwrite(f'{debug_dir}/gameplay_{t}s.png', img)
+    print(f'verification images in {debug_dir}/' + (' (gameplay: without | with glare removal)' if dg else ''))
 
 
 if __name__ == '__main__':

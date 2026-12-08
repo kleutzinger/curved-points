@@ -6,3 +6,6 @@ __pycache__/
 /vids/border_frame.png
 # VLC snapshots
 /vids/vlcsnap-*
+/vids/setup_frame.png
+/vids/scan_cache.npz
+/vids/glare.npz
