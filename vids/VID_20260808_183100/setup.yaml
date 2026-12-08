@@ -1,8 +1,8 @@
 corners:
-  top_left: {x: 574.37, y: 781.01}
-  top_right: {x: 532.36, y: 301.93}
-  bottom_right: {x: 151.97, y: 466.16}
-  bottom_left: {x: 135.48, y: 758.38}
+  top_left: {x: 155.00, y: 468.00}
+  top_right: {x: 531.00, y: 310.00}
+  bottom_right: {x: 571.00, y: 775.00}
+  bottom_left: {x: 139.00, y: 756.00}
 top:
 right:
 bottom:
