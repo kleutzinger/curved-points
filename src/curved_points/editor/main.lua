@@ -9,8 +9,8 @@ local function readFile(path, mode)
 	return content
 end
 
--- Usage: love . [image.png] [points.yaml]
--- With a YAML path, Load/Export use that file instead of the LÖVE save dir.
+-- Point editor for screen corners, border points and glare centers.
+-- Usage: love <this folder> image.png points.yaml   (Export writes points.yaml)
 function love.load(args)
 	local imagePath, yamlPath
 	for _, a in ipairs(args or {}) do
@@ -19,6 +19,12 @@ function love.load(args)
 		elseif a:match("%.png$") or a:match("%.jpe?g$") then
 			imagePath = a
 		end
+	end
+
+	if not (imagePath and yamlPath) then
+		print("usage: love <editor folder> image.png points.yaml")
+		love.event.quit(1)
+		return
 	end
 
 	-- Initial state
@@ -52,14 +58,10 @@ function love.load(args)
 		},
 	}
 
-	if imagePath then
-		local data = readFile(imagePath, "rb")
-		assert(data, "could not read image " .. imagePath)
-		local fd = love.filesystem.newFileData(data, imagePath)
-		state.image = love.graphics.newImage(love.image.newImageData(fd))
-	else
-		state.image = love.graphics.newImage("pic.png")
-	end
+	local data = readFile(imagePath, "rb")
+	assert(data, "could not read image " .. imagePath)
+	local fd = love.filesystem.newFileData(data, imagePath)
+	state.image = love.graphics.newImage(love.image.newImageData(fd))
 
 	-- Fit the image in the window
 	local ww, wh = love.graphics.getDimensions()
@@ -68,9 +70,7 @@ function love.load(args)
 	state.offsetX = (ww - 130 - iw * state.scale) / 2
 	state.offsetY = (wh - ih * state.scale) / 2
 
-	if yamlPath then
-		importYAML()
-	end
+	importYAML()
 
 	-- Position buttons on the right side
 	local buttonY = 10
@@ -410,12 +410,7 @@ end
 
 function importYAML()
 	-- Try to read the YAML file
-	local content
-	if state.yamlPath then
-		content = readFile(state.yamlPath)
-	else
-		content = love.filesystem.read("crt_points.yaml")
-	end
+	local content = readFile(state.yamlPath)
 	if not content then
 		print("No previous YAML file found")
 		return
@@ -458,23 +453,12 @@ function exportToYAML()
 	exportEdge("left", state.left)
 	exportEdge("glares", state.glares)
 
-	if state.yamlPath then
-		local f, err = io.open(state.yamlPath, "w")
-		if not f then
-			print("Failed to write file: " .. err)
-			return
-		end
-		f:write(yaml)
-		f:close()
-		print("YAML exported to: " .. state.yamlPath)
+	local f, err = io.open(state.yamlPath, "w")
+	if not f then
+		print("Failed to write file: " .. err)
 		return
 	end
-
-	-- Save to file with absolute path
-	local success, message = love.filesystem.write("crt_points.yaml", yaml)
-	if not success then
-		print("Failed to write file: " .. message)
-	else
-		print("YAML exported to: " .. love.filesystem.getSaveDirectory() .. "/crt_points.yaml")
-	end
+	f:write(yaml)
+	f:close()
+	print("YAML exported to: " .. state.yamlPath)
 end

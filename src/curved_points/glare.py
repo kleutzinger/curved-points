@@ -1,7 +1,7 @@
 """Remove fixed glare (reflections on the CRT glass) from video frames.
 
 Assumes the camera and lights don't move. Each glare is picked by hand (its
-center, in main.lua) and handled in a small box around that point:
+center, in the editor) and handled in a small box around that point:
 
 1. Glare image: per pixel and channel, the 5th-percentile brightness over
    sampled frames. The game picture often goes dark, the reflection never
@@ -16,7 +16,7 @@ Subtraction happens in pixel values (not linear light: the phone's tone curve
 is unknown and assuming sRGB made it much worse). Pixels clipped to white
 inside a spot can't be recovered and are filled from their surroundings.
 
-calibrate.py builds the model (vids/glare.npz); unwarp_video.py applies it.
+The scan builds the model (glare.npz in the video's folder); rendering applies it.
 """
 import cv2
 import numpy as np

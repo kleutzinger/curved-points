@@ -2,6 +2,7 @@
 name = "curved-points"
 version = "0.1.0"
 description = "Unwarp phone videos of Melee on a CRT into flat 73:60 video"
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "click>=8.1",
@@ -11,6 +12,9 @@ dependencies = [
     "scipy>=1.11",
 ]
 
-[tool.uv]
-# a set of scripts, not an installable package
-package = false
+[project.scripts]
+curved-points = "curved_points.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
