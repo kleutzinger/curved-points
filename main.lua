@@ -1,11 +1,35 @@
-function love.load()
+-- Read a file from any path (love.filesystem only sees the game and save dirs)
+local function readFile(path, mode)
+	local f = io.open(path, mode or "r")
+	if not f then
+		return nil
+	end
+	local content = f:read("*a")
+	f:close()
+	return content
+end
+
+-- Usage: love . [image.png] [points.yaml]
+-- With a YAML path, Load/Export use that file instead of the LÖVE save dir.
+function love.load(args)
+	local imagePath, yamlPath
+	for _, a in ipairs(args or {}) do
+		if a:match("%.ya?ml$") then
+			yamlPath = a
+		elseif a:match("%.png$") or a:match("%.jpe?g$") then
+			imagePath = a
+		end
+	end
+
 	-- Initial state
 	state = {
 		image = nil,
+		yamlPath = yamlPath,
 		scale = 1.0,
 		offsetX = 0,
 		offsetY = 0,
 		dragging = false,
+		moving = nil, -- {list = ..., index = ...} while left-dragging a point
 		lastX = 0,
 		lastY = 0,
 		corners = {},
@@ -26,8 +50,25 @@ function love.load()
 		},
 	}
 
-	-- Load image from disk (you'll need to replace this path)
-	state.image = love.graphics.newImage("pic.png")
+	if imagePath then
+		local data = readFile(imagePath, "rb")
+		assert(data, "could not read image " .. imagePath)
+		local fd = love.filesystem.newFileData(data, imagePath)
+		state.image = love.graphics.newImage(love.image.newImageData(fd))
+	else
+		state.image = love.graphics.newImage("pic.png")
+	end
+
+	-- Fit the image in the window
+	local ww, wh = love.graphics.getDimensions()
+	local iw, ih = state.image:getDimensions()
+	state.scale = math.min((ww - 130) / iw, wh / ih)
+	state.offsetX = (ww - 130 - iw * state.scale) / 2
+	state.offsetY = (wh - ih * state.scale) / 2
+
+	if yamlPath then
+		importYAML()
+	end
 
 	-- Position buttons on the right side
 	local buttonY = 10
@@ -125,7 +166,6 @@ function love.mousepressed(x, y, button)
 				if btn.mode == "export" then
 					sortPoints() -- Sort before export
 					exportToYAML()
-					print("YAML exported to: " .. love.filesystem.getSaveDirectory() .. "/crt_points.yaml")
 				elseif btn.mode == "load" then
 					importYAML()
 				else
@@ -134,6 +174,23 @@ function love.mousepressed(x, y, button)
 				return
 			end
 		end
+	end
+
+	-- Left-drag an existing point (any edge or corner) to move it
+	if button == 1 then
+		local worldX = (x - state.offsetX) / state.scale
+		local worldY = (y - state.offsetY) / state.scale
+		local best, bestDist = nil, 12 / state.scale
+		for _, name in ipairs({ "corners", "top", "right", "bottom", "left" }) do
+			for i, p in ipairs(state[name]) do
+				local d = math.sqrt((p.x - worldX) ^ 2 + (p.y - worldY) ^ 2)
+				if d < bestDist then
+					best, bestDist = { list = name, index = i }, d
+				end
+			end
+		end
+		state.moving = best
+		return
 	end
 
 	-- Start dragging with middle mouse
@@ -179,9 +236,17 @@ function love.mousereleased(x, y, button)
 	if button == 3 then -- Middle click
 		state.dragging = false
 	end
+	if button == 1 then
+		state.moving = nil
+	end
 end
 
 function love.mousemoved(x, y)
+	if state.moving then
+		local p = state[state.moving.list][state.moving.index]
+		p.x = (x - state.offsetX) / state.scale
+		p.y = (y - state.offsetY) / state.scale
+	end
 	if state.dragging then
 		state.offsetX = state.offsetX + (x - state.lastX)
 		state.offsetY = state.offsetY + (y - state.lastY)
@@ -268,7 +333,7 @@ function love.draw()
 
 	-- Draw controls in bottom right
 	love.graphics.setColor(1, 1, 1, 1)
-	local controls = "RClick: Add | Shift+RClick: Del | Arrows/MMB: Pan | Wheel: Zoom"
+	local controls = "LDrag: Move | RClick: Add | Shift+RClick: Del | Arrows/MMB: Pan | Wheel: Zoom"
 	local fw = love.graphics.getFont():getWidth(controls)
 	local fh = love.graphics.getFont():getHeight()
 	love.graphics.print(controls, love.graphics.getWidth() - fw - 10, love.graphics.getHeight() - fh - 10)
@@ -306,7 +371,7 @@ function parseYAML(content)
 			if x and y then
 				if section == "corners" then
 					-- For corners, we need to parse the position
-					local pos = line:match("^%s*(%w+):")
+					local pos = line:match("^%s*([%w_]+):")
 					if pos == "top_left" then
 						result.corners[1] = { x = x, y = y }
 					elseif pos == "top_right" then
@@ -328,7 +393,12 @@ end
 
 function importYAML()
 	-- Try to read the YAML file
-	local content, size = love.filesystem.read("crt_points.yaml")
+	local content
+	if state.yamlPath then
+		content = readFile(state.yamlPath)
+	else
+		content = love.filesystem.read("crt_points.yaml")
+	end
 	if not content then
 		print("No previous YAML file found")
 		return
@@ -368,6 +438,18 @@ function exportToYAML()
 	exportEdge("right", state.right)
 	exportEdge("bottom", state.bottom)
 	exportEdge("left", state.left)
+
+	if state.yamlPath then
+		local f, err = io.open(state.yamlPath, "w")
+		if not f then
+			print("Failed to write file: " .. err)
+			return
+		end
+		f:write(yaml)
+		f:close()
+		print("YAML exported to: " .. state.yamlPath)
+		return
+	end
 
 	-- Save to file with absolute path
 	local success, message = love.filesystem.write("crt_points.yaml", yaml)
