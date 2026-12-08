@@ -1,0 +1,10 @@
+corners:
+  top_left: {x: 574.37, y: 781.01}
+  top_right: {x: 532.36, y: 301.93}
+  bottom_right: {x: 151.97, y: 466.16}
+  bottom_left: {x: 135.48, y: 758.38}
+top:
+right:
+bottom:
+left:
+glares:
